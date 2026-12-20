@@ -2,11 +2,11 @@ use std::{
     error::Error,
     fmt::{self, Write},
     fs,
-    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, Ordering as O},
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -38,6 +38,9 @@ const KEY_ESC: u16 = 1;
 const THREAD_STACK: usize = 16 * 1024;
 const MAX_HITS: usize = 16;
 const MAX_DEV_SLOTS: usize = 32;
+const MAX_EPOLL_EVENTS: usize = 16;
+
+// main thread (Wayland + epoll event loop for every keyboard) + one timing thread
 
 const S: i32 = 2;
 const CW: i32 = 8 * S;
@@ -173,51 +176,31 @@ impl DevName {
     }
 }
 
+/// A keyboard that is polled by the main thread's epoll loop (no thread of its own).
+struct Reader {
+    name: DevName,
+    dev: Device,
+}
+
 struct DevRegistry {
-    seen: [Option<DevName>; MAX_DEV_SLOTS],
+    readers: Vec<Reader>,
     skip: [Option<DevName>; MAX_DEV_SLOTS],
 }
 
 impl DevRegistry {
     const fn new() -> Self {
         Self {
-            seen: [None; MAX_DEV_SLOTS],
+            readers: Vec::new(),
             skip: [None; MAX_DEV_SLOTS],
         }
     }
 
-    fn contains(list: &[Option<DevName>; MAX_DEV_SLOTS], name: &[u8]) -> bool {
-        list.iter().flatten().any(|d| d.as_bytes() == name)
-    }
-
     fn contains_seen(&self, name: &[u8]) -> bool {
-        Self::contains(&self.seen, name)
+        self.readers.iter().any(|r| r.name.as_bytes() == name)
     }
 
     fn contains_skip(&self, name: &[u8]) -> bool {
-        Self::contains(&self.skip, name)
-    }
-
-    fn insert_seen(&mut self, name: &[u8]) -> bool {
-        if self.contains_seen(name) {
-            return true;
-        }
-        if let Some(slot) = self.seen.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(DevName::from_bytes(name));
-            true
-        } else {
-            false
-        }
-    }
-
-    fn remove_seen(&mut self, name: &[u8]) {
-        if let Some(slot) = self
-            .seen
-            .iter_mut()
-            .find(|s| s.is_some_and(|d| d.as_bytes() == name))
-            {
-                *slot = None;
-            }
+        self.skip.iter().flatten().any(|d| d.as_bytes() == name)
     }
 
     fn insert_skip(&mut self, name: &[u8]) {
@@ -239,7 +222,11 @@ impl DevRegistry {
     }
 
     fn any_seen(&self) -> bool {
-        self.seen.iter().any(|s| s.is_some())
+        !self.readers.is_empty()
+    }
+
+    fn full(&self) -> bool {
+        self.readers.len() >= MAX_DEV_SLOTS
     }
 }
 
@@ -270,10 +257,27 @@ fn wake(state: &AppState) {
 fn notify(state: &AppState) {
     let fd = state.wake_fd.load(O::Relaxed);
     if fd >= 0 {
-        let b = [1u8];
+        let b = 1u64.to_ne_bytes();
         unsafe {
-            libc::write(fd, b.as_ptr().cast(), 1);
+            libc::write(fd, b.as_ptr().cast(), b.len());
         }
+    }
+}
+
+/// One eventfd,  a single fd, no kernel pipe buffer/page, and repeated notifies coalesce into one counter that single read clears
+fn new_wake_fd() -> std::io::Result<RawFd> {
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(fd)
+    }
+}
+
+fn drain_wake_fd(fd: RawFd) {
+    let mut buf = [0u8; 8];
+    unsafe {
+        libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
     }
 }
 
@@ -343,6 +347,130 @@ fn wait(state: &AppState, dur: Duration) -> bool {
     }
 }
 
+// SIMD pixel kernels
+
+mod simd {
+    /// Scalar reference: also the fallback on targets without a SIMD path.
+    #[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    pub fn blit_row_k2_scalar(r0: &mut [u32], r1: &mut [u32], bits: u8, c: u32) {
+        for bit in 0..8usize {
+            if (bits >> (7 - bit)) & 1 == 1 {
+                r0[bit * 2] = c;
+                r0[bit * 2 + 1] = c;
+                r1[bit * 2] = c;
+                r1[bit * 2 + 1] = c;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod arch {
+        use core::arch::x86_64::*;
+
+        #[allow(unused_unsafe)]
+        pub fn fill(dst: &mut [u32], c: u32) {
+            let mut it = dst.chunks_exact_mut(16);
+            unsafe {
+                let v = _mm_set1_epi32(c as i32);
+                for ch in &mut it {
+                    let p = ch.as_mut_ptr().cast::<__m128i>();
+                    _mm_storeu_si128(p, v);
+                    _mm_storeu_si128(p.add(1), v);
+                    _mm_storeu_si128(p.add(2), v);
+                    _mm_storeu_si128(p.add(3), v);
+                }
+            }
+            it.into_remainder().fill(c);
+        }
+
+        /// Draw one glyph row (8 bits) at 2x scale into two pixel rows of 16 px each.
+        /// Set bits are painted with `c`, clear bits leave the destination untouched.
+        #[allow(unused_unsafe)]
+        pub fn blit_row_k2(r0: &mut [u32], r1: &mut [u32], bits: u8, c: u32) {
+            assert!(r0.len() >= 16 && r1.len() >= 16);
+            unsafe {
+                let b = _mm_set1_epi32(bits as i32);
+                let sel_hi = _mm_set_epi32(0x10, 0x20, 0x40, 0x80);
+                let sel_lo = _mm_set_epi32(0x01, 0x02, 0x04, 0x08);
+                let m_hi = _mm_cmpeq_epi32(_mm_and_si128(b, sel_hi), sel_hi);
+                let m_lo = _mm_cmpeq_epi32(_mm_and_si128(b, sel_lo), sel_lo);
+                // each source pixel becomes two destination pixels
+                let m = [
+                    _mm_unpacklo_epi32(m_hi, m_hi),
+                    _mm_unpackhi_epi32(m_hi, m_hi),
+                    _mm_unpacklo_epi32(m_lo, m_lo),
+                    _mm_unpackhi_epi32(m_lo, m_lo),
+                ];
+                let col = _mm_set1_epi32(c as i32);
+                for row in [r0.as_mut_ptr(), r1.as_mut_ptr()] {
+                    let p = row.cast::<__m128i>();
+                    for (i, &mk) in m.iter().enumerate() {
+                        let d = _mm_loadu_si128(p.add(i));
+                        let o = _mm_or_si128(_mm_and_si128(mk, col), _mm_andnot_si128(mk, d));
+                        _mm_storeu_si128(p.add(i), o);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    mod arch {
+        use core::arch::aarch64::*;
+
+        pub fn fill(dst: &mut [u32], c: u32) {
+            let mut it = dst.chunks_exact_mut(16);
+            unsafe {
+                let v = vdupq_n_u32(c);
+                for ch in &mut it {
+                    let p = ch.as_mut_ptr();
+                    vst1q_u32(p, v);
+                    vst1q_u32(p.add(4), v);
+                    vst1q_u32(p.add(8), v);
+                    vst1q_u32(p.add(12), v);
+                }
+            }
+            it.into_remainder().fill(c);
+        }
+
+        pub fn blit_row_k2(r0: &mut [u32], r1: &mut [u32], bits: u8, c: u32) {
+            assert!(r0.len() >= 16 && r1.len() >= 16);
+            unsafe {
+                const HI: [u32; 4] = [0x80, 0x40, 0x20, 0x10];
+                const LO: [u32; 4] = [0x08, 0x04, 0x02, 0x01];
+                let b = vdupq_n_u32(bits as u32);
+                let m_hi = vtstq_u32(b, vld1q_u32(HI.as_ptr()));
+                let m_lo = vtstq_u32(b, vld1q_u32(LO.as_ptr()));
+                let m = [
+                    vzip1q_u32(m_hi, m_hi),
+                    vzip2q_u32(m_hi, m_hi),
+                    vzip1q_u32(m_lo, m_lo),
+                    vzip2q_u32(m_lo, m_lo),
+                ];
+                let col = vdupq_n_u32(c);
+                for row in [r0.as_mut_ptr(), r1.as_mut_ptr()] {
+                    for (i, &mk) in m.iter().enumerate() {
+                        let p = row.add(i * 4);
+                        vst1q_u32(p, vbslq_u32(mk, col, vld1q_u32(p)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    mod arch {
+        pub fn fill(dst: &mut [u32], c: u32) {
+            dst.fill(c);
+        }
+        pub fn blit_row_k2(r0: &mut [u32], r1: &mut [u32], bits: u8, c: u32) {
+            super::blit_row_k2_scalar(r0, r1, bits, c);
+        }
+    }
+
+    pub use arch::{blit_row_k2, fill};
+}
+
 // drawing
 
 struct Canvas<'a> {
@@ -359,7 +487,7 @@ impl Canvas<'_> {
         }
         for j in y.max(0)..(y + h).min(self.h) {
             let o = (j * self.w) as usize;
-            self.px[o + x0 as usize..o + x1 as usize].fill(c);
+            simd::fill(&mut self.px[o + x0 as usize..o + x1 as usize], c);
         }
     }
 
@@ -367,19 +495,42 @@ impl Canvas<'_> {
         self.text_k(x, y, s, c, S);
     }
 
+    /// 2x glyph fast path: fully inside the canvas only, otherwise caller falls back.
+    fn glyph_k2(&mut self, x: i32, y: i32, g: &[u8; 6], c: u32) -> bool {
+        if x < 0 || y < 0 || x + 16 > self.w || y + 12 > self.h {
+            return false;
+        }
+        let (x, y, w) = (x as usize, y as usize, self.w as usize);
+        for (r, &bits) in g.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let o = (y + r * 2) * w + x;
+            let (a, b) = self.px[o..o + w + 16].split_at_mut(w);
+            simd::blit_row_k2(&mut a[..16], &mut b[..16], bits, c);
+        }
+        true
+    }
+
     fn text_k(&mut self, mut x: i32, y: i32, s: &str, c: u32, k: i32) {
         for ch in s.bytes().map(|b| b.to_ascii_uppercase()) {
             if (0x20..0x60).contains(&ch) {
-                let g = GLYPH[(ch - 0x20) as usize];
-                for (r, row) in g.iter().enumerate() {
-                    for bit in 0..8i32 {
-                        if (row >> (7 - bit)) & 1 == 1 {
-                            self.rect(x + bit * k, y + r as i32 * k, k, k, c);
-                        }
-                    }
+                let g = &GLYPH[(ch - 0x20) as usize];
+                if !(k == 2 && self.glyph_k2(x, y, g, c)) {
+                    self.glyph_scalar(x, y, g, c, k);
                 }
             }
             x += 8 * k;
+        }
+    }
+
+    fn glyph_scalar(&mut self, x: i32, y: i32, g: &[u8; 6], c: u32, k: i32) {
+        for (r, row) in g.iter().enumerate() {
+            for bit in 0..8i32 {
+                if (row >> (7 - bit)) & 1 == 1 {
+                    self.rect(x + bit * k, y + r as i32 * k, k, k, c);
+                }
+            }
         }
     }
 }
@@ -500,7 +651,7 @@ fn render(
     focus: usize,
 ) {
     let o = O::Relaxed;
-    c.px.fill(BLACK);
+    simd::fill(c.px, BLACK);
 
     let running = st.running.load(o);
     let hold_mode = st.hold_mode.load(o);
@@ -1022,75 +1173,70 @@ fn handle_ev(state: &AppState, ev: InputEvent) {
     }
 }
 
-fn device_reader(
-    mut dev: Device,
-    state: Arc<AppState>,
-    reg: Arc<Mutex<DevRegistry>>,
-    name: DevName,
-) {
-    eprintln!("[rlicker] Keyboard reader started: {}", name.as_str());
+fn epoll_add(ep: RawFd, fd: RawFd) -> bool {
+    let mut ev = libc::epoll_event {
+        events: libc::EPOLLIN as u32,
+        u64: fd as u64,
+    };
+    unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, fd, &mut ev) == 0 }
+}
 
-    loop {
-        if state.shutdown.load(O::Relaxed) {
-            break;
+/// Nonblocking drain of 1 readable keyboard return false when device gone
+fn pump_reader(state: &AppState, r: &mut Reader) -> bool {
+    match r.dev.fetch_events() {
+        Ok(events) => {
+            for event in events {
+                handle_ev(state, event);
+            }
+            true
         }
-
-        match dev.fetch_events() {
-            Ok(events) => {
-                for event in events {
-                    handle_ev(&state, event);
-                }
-            }
-
-            Err(err) => {
-                eprintln!(
-                    "[rlicker] Keyboard reader stopped: {}: {err}",
-                    name.as_str()
-                );
-                break;
-            }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
+        Err(e) => {
+            eprintln!("[rlicker] Keyboard reader stopped: {}: {e}", r.name.as_str());
+            false
         }
     }
+}
 
-    let kb = {
-        let mut r = reg.lock().unwrap_or_else(|e| e.into_inner());
-        r.remove_seen(name.as_bytes());
-        r.any_seen()
+fn drop_reader(state: &AppState, reg: &mut DevRegistry, ep: RawFd, fd: RawFd) {
+    let Some(pos) = reg.readers.iter().position(|r| r.dev.as_raw_fd() == fd) else {
+        return;
     };
 
-    if !kb {
+    unsafe {
+        libc::epoll_ctl(ep, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+    }
+    drop(reg.readers.swap_remove(pos)); // closes the fd
+
+    if !reg.any_seen() {
         state.hotkey_held.store(false, O::SeqCst);
 
         if state.hold_mode.load(O::Relaxed) {
-            set_running(&state, false);
+            set_running(state, false);
         }
     }
 
-    notify(&state);
+    notify(state);
 }
 
-fn scan_devices(state: &Arc<AppState>, reg: &Arc<Mutex<DevRegistry>>) {
+fn scan_devices(state: &AppState, reg: &mut DevRegistry, ep: RawFd) {
     let mut path_buf = [0u8; 40];
     let prefix = b"/dev/input/";
 
-    {
-        let mut r = reg.lock().unwrap_or_else(|e| e.into_inner());
+    reg.retain_skip(|n| {
+        let nb = n.as_bytes();
+        let total = prefix.len() + nb.len();
 
-        r.retain_skip(|n| {
-            let nb = n.as_bytes();
-            let total = prefix.len() + nb.len();
+        if total > path_buf.len() {
+            return false;
+        }
 
-            if total > path_buf.len() {
-                return false;
-            }
+        path_buf[..prefix.len()].copy_from_slice(prefix);
+        path_buf[prefix.len()..total].copy_from_slice(nb);
 
-            path_buf[..prefix.len()].copy_from_slice(prefix);
-            path_buf[prefix.len()..total].copy_from_slice(nb);
-
-            let s = std::str::from_utf8(&path_buf[..total]).unwrap_or("");
-            Path::new(s).exists()
-        });
-    }
+        let s = std::str::from_utf8(&path_buf[..total]).unwrap_or("");
+        Path::new(s).exists()
+    });
 
     let Ok(rd) = fs::read_dir("/dev/input") else {
         return;
@@ -1108,12 +1254,8 @@ fn scan_devices(state: &Arc<AppState>, reg: &Arc<Mutex<DevRegistry>>) {
             continue;
         }
 
-        {
-            let r = reg.lock().unwrap_or_else(|e| e.into_inner());
-
-            if r.contains_skip(nb) || r.contains_seen(nb) {
-                continue;
-            }
+        if reg.contains_skip(nb) || reg.contains_seen(nb) || reg.full() {
+            continue;
         }
 
         let Ok(dev) = Device::open(e.path()) else {
@@ -1124,53 +1266,44 @@ fn scan_devices(state: &Arc<AppState>, reg: &Arc<Mutex<DevRegistry>>) {
             .supported_keys()
             .is_some_and(|k| k.contains(KeyCode::KEY_ENTER))
             {
-                reg.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert_skip(nb);
+                reg.insert_skip(nb);
                 continue;
             }
 
-            let dev_name = DevName::from_bytes(nb);
+            let name = DevName::from_bytes(nb);
+        eprintln!("[rlicker] Keyboard detected: {}", name.as_str());
 
-        eprintln!("[rlicker] Keyboard detected: {}", dev_name.as_str());
-
-        if !reg
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert_seen(nb)
-            {
-                continue;
-            }
-
-            let (st, rg) = (state.clone(), reg.clone());
-
-        if spawn_small(move || device_reader(dev, st, rg, dev_name)).is_err() {
-            reg.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_seen(nb);
-
-            eprintln!(
-                "[rlicker] Failed to start keyboard reader: {}",
-                dev_name.as_str()
-            );
+        if dev.set_nonblocking(true).is_err() || !epoll_add(ep, dev.as_raw_fd()) {
+            eprintln!("[rlicker] Failed to start keyboard reader: {}", name.as_str());
+            continue;
         }
+
+        eprintln!("[rlicker] Keyboard reader started: {}", name.as_str());
+        reg.readers.push(Reader { name, dev });
     }
 }
 
 // main
 
-fn cleanup_fds(state: &AppState, wake_rd: i32, wake_wr: i32) {
+fn cleanup_fds(state: &AppState, wake_fd: RawFd) {
     state.shutdown.store(true, O::SeqCst);
     state.running.store(false, O::SeqCst);
+    state.wake_fd.store(-1, O::SeqCst); // never write to a closed fd
     wake(state);
 
     unsafe {
-        libc::close(wake_rd);
-        libc::close(wake_wr);
+        libc::close(wake_fd);
     }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // Only two threads exist and the second barely allocates one arena avoids
+    // glibc creating a second 64 MiB-reserved heap (+ headers)
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
+
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
     let qh = queue.handle();
@@ -1253,28 +1386,28 @@ fn main() -> Result<(), Box<dyn Error>> {
                          wake_fd: AtomicI32::new(-1),
     });
 
-    let mut pfd = [0 as libc::c_int; 2];
-
-    if unsafe {
-        libc::pipe2(
-            pfd.as_mut_ptr(),
-                    libc::O_CLOEXEC | libc::O_NONBLOCK,
-        )
-    } != 0
-    {
-        return Err("pipe2 failed".into());
-    }
-
-    let (wake_rd, wake_wr) = (pfd[0], pfd[1]);
-    state.wake_fd.store(wake_wr, O::Relaxed);
+    let wake_fd = new_wake_fd().map_err(|e| format!("eventfd failed: {e}"))?;
+    state.wake_fd.store(wake_fd, O::Relaxed);
 
     spawn_small({
         let s = state.clone();
         move || clicker_loop(s)
     })?;
 
-    let reg = Arc::new(Mutex::new(DevRegistry::new()));
-    scan_devices(&state, &reg);
+    let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if ep < 0 {
+        return Err("epoll_create1 failed".into());
+    }
+    let ep = unsafe { OwnedFd::from_raw_fd(ep) };
+    let epfd = ep.as_raw_fd();
+
+    let wl_fd = conn.backend().poll_fd().as_raw_fd();
+    if !epoll_add(epfd, wl_fd) || !epoll_add(epfd, wake_fd) {
+        return Err("epoll_ctl failed".into());
+    }
+
+    let mut reg = DevRegistry::new();
+    scan_devices(&state, &mut reg, epfd);
 
     let mut app = App {
         state: state.clone(),
@@ -1301,8 +1434,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     app.surface.commit();
 
-    let wl_fd = conn.backend().poll_fd().as_raw_fd();
-    let mut junk = [0u8; 16];
     let mut next_scan = Instant::now() + Duration::from_secs(3);
 
     while !app.quit {
@@ -1317,26 +1448,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         };
 
-        let now = Instant::now();
-        let timeout = next_scan
-        .saturating_duration_since(now)
-        .as_millis()
-        .min(i32::MAX as u128) as i32;
+        let rem = next_scan.saturating_duration_since(Instant::now());
+        let timeout = rem.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
 
-        let mut fds = [
-            libc::pollfd {
-                fd: wl_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake_rd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        let mut evs = [libc::epoll_event { events: 0, u64: 0 }; MAX_EPOLL_EVENTS];
+        let n = unsafe {
+            libc::epoll_wait(epfd, evs.as_mut_ptr(), MAX_EPOLL_EVENTS as i32, timeout)
+        };
 
         if n < 0 {
             drop(guard);
@@ -1347,11 +1465,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                 continue;
             }
 
-            cleanup_fds(&state, wake_rd, wake_wr);
-            return Err(format!("poll failed: {err}").into());
+            cleanup_fds(&state, wake_fd);
+            return Err(format!("epoll_wait failed: {err}").into());
         }
 
-        if fds[0].revents & libc::POLLIN != 0 {
+        let ready = &evs[..n as usize];
+        let has = |fd: RawFd| ready.iter().any(|e| e.u64 == fd as u64);
+
+        if has(wl_fd) {
             match guard.read() {
                 Ok(_) => {}
 
@@ -1359,7 +1480,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if e.kind() == std::io::ErrorKind::WouldBlock => {}
 
                 Err(e) => {
-                    cleanup_fds(&state, wake_rd, wake_wr);
+                    cleanup_fds(&state, wake_fd);
                     return Err(e.into());
                 }
             }
@@ -1369,17 +1490,32 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         let mut dirty = false;
 
-        if fds[1].revents & libc::POLLIN != 0 {
-            while unsafe {
-                libc::read(wake_rd, junk.as_mut_ptr().cast(), junk.len())
-            } > 0
-            {}
+        if has(wake_fd) {
+            drain_wake_fd(wake_fd);
 
             dirty = true;
         }
 
+        // keyboards handled inline on this thread no per-device threads
+        for e in ready {
+            let fd = e.u64 as RawFd;
+            if fd == wl_fd || fd == wake_fd {
+                continue;
+            }
+
+            let alive = reg
+            .readers
+            .iter_mut()
+            .find(|r| r.dev.as_raw_fd() == fd)
+            .map_or(true, |r| pump_reader(&state, r));
+
+            if !alive {
+                drop_reader(&state, &mut reg, epfd, fd);
+            }
+        }
+
         if Instant::now() >= next_scan {
-            scan_devices(&state, &reg);
+            scan_devices(&state, &mut reg, epfd);
             next_scan = Instant::now() + Duration::from_secs(3);
         }
 
@@ -1388,8 +1524,119 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    cleanup_fds(&state, wake_rd, wake_wr);
+    cleanup_fds(&state, wake_fd);
     drop(app);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canvas_pair() -> (Vec<u32>, Vec<u32>) {
+        let mut a = vec![0u32; (W * H) as usize];
+        for (i, p) in a.iter_mut().enumerate() {
+            *p = (i as u32).wrapping_mul(2654435761) | 0xFF00_0000;
+        }
+        (a.clone(), a)
+    }
+
+    fn readable(fd: RawFd) -> bool {
+        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut p, 1, 0) == 1 && p.revents & libc::POLLIN != 0 }
+    }
+
+    #[test]
+    fn wake_eventfd_notify_coalesces_and_drains() {
+        let fd = new_wake_fd().unwrap();
+        let st = AppState {
+            running: AtomicBool::new(false),
+            hold_mode: AtomicBool::new(false),
+            hotkey_held: AtomicBool::new(false),
+            grabbing: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            pointer_inside: AtomicBool::new(false),
+            uinput_ok: AtomicBool::new(false),
+            button_code: AtomicU16::new(BTN_LEFT),
+            hotkey_code: AtomicU16::new(0),
+            vals: Default::default(),
+            clicks: AtomicU32::new(0),
+            parker: OnceLock::new(),
+            wake_fd: AtomicI32::new(fd),
+        };
+        assert!(!readable(fd));
+        for _ in 0..1000 {
+            notify(&st); // must never block or fill up
+        }
+        assert!(readable(fd));
+        drain_wake_fd(fd); // one read clears every pending notify
+        assert!(!readable(fd));
+        notify(&st);
+        assert!(readable(fd));
+        st.wake_fd.store(-1, O::SeqCst);
+        drain_wake_fd(fd);
+        notify(&st); // fd disabled no-op, no write to a closed/other fd
+        assert!(!readable(fd));
+        unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn fill_matches_scalar() {
+        for len in [0usize, 1, 5, 15, 16, 17, 31, 64, 340, 1001] {
+            let mut a = vec![7u32; len];
+            let mut b = vec![7u32; len];
+            simd::fill(&mut a, CYAN);
+            b.fill(CYAN);
+            assert_eq!(a, b, "len {len}");
+        }
+    }
+
+    #[test]
+    fn glyph_row_matches_scalar_for_all_bytes() {
+        for bits in 0..=255u8 {
+            let mut a0 = [0x1111_1111u32; 16];
+            let mut a1 = [0x2222_2222u32; 16];
+            let (mut b0, mut b1) = (a0, a1);
+            simd::blit_row_k2(&mut a0, &mut a1, bits, YEL);
+            simd::blit_row_k2_scalar(&mut b0, &mut b1, bits, YEL);
+            assert_eq!((a0, a1), (b0, b1), "bits {bits:08b}");
+        }
+    }
+
+    #[test]
+    fn text_fast_path_is_pixel_identical_to_original() {
+        let all: String = (0x20u8..0x60).map(|b| b as char).collect();
+        let (mut fast, mut slow) = canvas_pair();
+
+        let mut cf = Canvas { w: W, h: H, px: &mut fast };
+        let mut cs = Canvas { w: W, h: H, px: &mut slow };
+
+        for (i, chunk) in all.as_bytes().chunks(20).enumerate() {
+            let s = std::str::from_utf8(chunk).unwrap();
+            let y = 10 + i as i32 * 14;
+            cf.text(PAD_X, y, s, WHITE);
+
+            let mut x = PAD_X;
+            for ch in s.bytes() {
+                let g = &GLYPH[(ch - 0x20) as usize];
+                cs.glyph_scalar(x, y, g, WHITE, S);
+                x += 8 * S;
+            }
+        }
+        assert!(fast == slow);
+    }
+
+    #[test]
+    fn edge_clipping_falls_back_correctly() {
+        for (x, y) in [(-5, 3), (W - 7, 3), (3, -4), (3, H - 5), (W - 16, H - 12)] {
+            let (mut fast, mut slow) = canvas_pair();
+            Canvas { w: W, h: H, px: &mut fast }.text(x, y, "AB", MUT);
+            let mut cs = Canvas { w: W, h: H, px: &mut slow };
+            for (i, ch) in "AB".bytes().enumerate() {
+                cs.glyph_scalar(x + i as i32 * 16, y, &GLYPH[(ch - 0x20) as usize], MUT, S);
+            }
+            assert!(fast == slow, "({x},{y})");
+        }
+    }
 }
