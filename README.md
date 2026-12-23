@@ -1,6 +1,6 @@
 # Rlicker
 Rlicker is an autoclicker built in rust built to use as little ram as possible without being terminal based.
-At the time of writing Rlicker uses 1.25 Megabytes of ram
+At the time of writing Rlicker uses ~~1.25~~ (nope now its 1.05 :D ) Megabytes of ram
 
 ### It is made for fun it might not work on ur system, my setup: KDE plasma wayland on an Arch based distro.
 ## This is !!Incompatible!! with Windows and i dont plan on adding windows support
