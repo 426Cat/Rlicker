@@ -1,9 +1,12 @@
 use std::{
     error::Error,
-    fmt::{self, Write},
-    fs,
-    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
-    path::Path,
+    fmt::Write as _,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::{
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::fs::OpenOptionsExt,
+    },
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, Ordering as O},
         Arc, OnceLock,
@@ -30,91 +33,124 @@ use wayland_protocols::xdg::shell::client::{
     xdg_surface as xs, xdg_toplevel as xt, xdg_wm_base as wm,
 };
 
-use evdev::{uinput::VirtualDevice, AttributeSet, Device, EventType, InputEvent, KeyCode};
-
+// Linux input constants (linux/input-event-codes.h)
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
+const KEY_ESC: u16 = 1;
+const KEY_ENTER: u16 = 28;
 const BTN_LEFT: u16 = 272;
 const BTN_RIGHT: u16 = 273;
-const KEY_ESC: u16 = 1;
+const KEY_BYTES: usize = 0x300 / 8;
+
 const THREAD_STACK: usize = 16 * 1024;
-const MAX_HITS: usize = 16;
+const MAX_HITS: usize = 12;
 const MAX_DEV_SLOTS: usize = 32;
 const MAX_EPOLL_EVENTS: usize = 16;
+
+/// Tail of every delay that is busy-waited instead of slept. Higher = more
+/// accurate under load, lower = less CPU.
+const SPIN: Duration = Duration::from_micros(60);
 
 // main thread (Wayland + epoll event loop for every keyboard) + one timing thread
 
 const S: i32 = 2;
-const CW: i32 = 8 * S;
-const PAD_X: i32 = 12;
-const COL_2: i32 = PAD_X + 144;
-const COL_3: i32 = PAD_X + 224;
-const W: i32 = 340;
+const CW: i32 = 6 * S; // 5 px glyph + 1 px gap
+const PAD_X: i32 = 14;
+const W: i32 = 280;
 const H: i32 = 340;
 const FRAME_PX: usize = (W * H) as usize;
+const RADIUS: i32 = 8; // clamped to half the height of each shape
 
 const FIELDS: usize = 5;
+const MS_FIELD: usize = 2;
+/// Maximum integer digits per field. The MS field also accepts ".d".
 const MAXW: [usize; FIELDS] = [3, 3, 4, 4, 4];
+const BOX_CHARS: i32 = 6;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32
 }
 
-const BLACK: u32 = rgb(0, 0, 0);
-const WHITE: u32 = rgb(255, 255, 255);
-const MUT: u32 = rgb(120, 120, 120);
+const BG: u32 = rgb(0, 0, 0);
+const WHITE: u32 = rgb(240, 240, 245);
+const MUT: u32 = rgb(125, 125, 138);
 const CYAN: u32 = rgb(85, 255, 255);
 const YEL: u32 = rgb(255, 255, 85);
-const SURF: u32 = rgb(30, 30, 30);
-const BTN_GREEN: u32 = rgb(20, 140, 30);
-const BTN_RED: u32 = rgb(160, 25, 25);
-const BTN_GRAY: u32 = rgb(70, 70, 80);
+const SURF: u32 = rgb(38, 38, 46);
+const ACCENT: u32 = rgb(30, 105, 125);
+const BTN_GREEN: u32 = rgb(25, 140, 55);
+const BTN_RED: u32 = rgb(180, 40, 45);
+const BTN_GRAY: u32 = rgb(62, 62, 74);
 
-// Bitmap 8x6 font, code points 0x20..0x5F. Bit 7 = leftmost pixel.
+// Minecraft-style 5x7 font, only the characters the UI and key names can show.
+// One byte per row, bit 4 = leftmost pixel.
+const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.:=_";
+
 #[rustfmt::skip]
-const GLYPH: [[u8; 6]; 64] = [
-    [0x00,0x00,0x00,0x00,0x00,0x00],[0x18,0x18,0x18,0x00,0x18,0x00],[0x36,0x36,0x00,0x00,0x00,0x00],[0x36,0x7F,0x36,0x7F,0x36,0x00],
-[0x18,0x3E,0x60,0x06,0x7C,0x18],[0x66,0x0C,0x18,0x30,0x66,0x00],[0x38,0x60,0x3B,0x66,0x3B,0x00],[0x18,0x18,0x00,0x00,0x00,0x00],
-[0x0C,0x18,0x18,0x18,0x18,0x0C],[0x18,0x0C,0x0C,0x0C,0x0C,0x18],[0x00,0x1C,0x7F,0x36,0x00,0x00],[0x00,0x18,0x7E,0x18,0x00,0x00],
-[0x00,0x00,0x00,0x18,0x10,0x00],[0x00,0x00,0x7F,0x00,0x00,0x00],[0x00,0x00,0x00,0x00,0x18,0x00],[0x03,0x06,0x0C,0x18,0x30,0x60],
-[0x3E,0x63,0x63,0x63,0x3E,0x00],[0x38,0x18,0x18,0x18,0x7E,0x00],[0x3E,0x63,0x0C,0x30,0x7F,0x00],[0x7E,0x03,0x1E,0x03,0x7E,0x00],
-[0x0E,0x1E,0x36,0x7F,0x06,0x00],[0x7E,0x60,0x7E,0x03,0x7E,0x00],[0x3C,0x60,0x7E,0x63,0x3E,0x00],[0x7F,0x06,0x0C,0x18,0x30,0x00],
-[0x3E,0x63,0x3E,0x63,0x3E,0x00],[0x3E,0x63,0x3F,0x03,0x1E,0x00],[0x00,0x18,0x00,0x00,0x18,0x00],[0x00,0x18,0x00,0x00,0x18,0x10],
-[0x07,0x1C,0x70,0x1C,0x07,0x00],[0x00,0x3E,0x00,0x3E,0x00,0x00],[0x70,0x1C,0x07,0x1C,0x70,0x00],[0x3C,0x06,0x1C,0x00,0x18,0x00],
-[0x1E,0x41,0x5D,0x5F,0x40,0x1C],[0x1C,0x36,0x63,0x7F,0x63,0x00],[0x7E,0x33,0x3E,0x33,0x7E,0x00],[0x3F,0x63,0x60,0x63,0x3E,0x00],
-[0x7E,0x33,0x33,0x33,0x7E,0x00],[0x7F,0x30,0x3C,0x30,0x7F,0x00],[0x7F,0x30,0x3C,0x30,0x78,0x00],[0x3F,0x60,0x6F,0x63,0x3F,0x00],
-[0x63,0x63,0x7F,0x63,0x63,0x00],[0x7E,0x18,0x18,0x18,0x7E,0x00],[0x1F,0x06,0x06,0x66,0x3C,0x00],[0x73,0x36,0x3C,0x36,0x73,0x00],
-[0x78,0x30,0x30,0x30,0x7F,0x00],[0x41,0x63,0x77,0x6B,0x63,0x00],[0x63,0x73,0x6B,0x67,0x63,0x00],[0x3E,0x63,0x63,0x63,0x3E,0x00],
-[0x7E,0x33,0x3E,0x30,0x78,0x00],[0x3E,0x63,0x63,0x63,0x3E,0x1B],[0x7E,0x33,0x3E,0x36,0x7B,0x00],[0x3E,0x60,0x3E,0x03,0x3E,0x00],
-[0x7E,0x5A,0x18,0x18,0x3C,0x00],[0x63,0x63,0x63,0x63,0x3E,0x00],[0x63,0x63,0x36,0x1C,0x08,0x00],[0x63,0x63,0x6B,0x3E,0x14,0x00],
-[0x63,0x36,0x1C,0x36,0x63,0x00],[0x63,0x36,0x1C,0x08,0x1C,0x00],[0x7F,0x06,0x1C,0x30,0x7F,0x00],[0x1E,0x18,0x18,0x18,0x18,0x1E],
-[0x60,0x30,0x18,0x0C,0x06,0x03],[0x3C,0x0C,0x0C,0x0C,0x0C,0x3C],[0x18,0x3C,0x66,0x00,0x00,0x00],[0x00,0x00,0x00,0x00,0x00,0xFF],
+const GLYPH: [[u8; 7]; 40] = [
+    [0x0E,0x11,0x13,0x15,0x19,0x11,0x0E], // 0
+[0x04,0x0C,0x04,0x04,0x04,0x04,0x1F], // 1
+[0x0E,0x11,0x01,0x06,0x08,0x11,0x1F], // 2
+[0x0E,0x11,0x01,0x06,0x01,0x11,0x0E], // 3
+[0x03,0x05,0x09,0x11,0x1F,0x01,0x01], // 4
+[0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E], // 5
+[0x06,0x08,0x10,0x1E,0x11,0x11,0x0E], // 6
+[0x1F,0x11,0x01,0x02,0x04,0x04,0x04], // 7
+[0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E], // 8
+[0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C], // 9
+[0x0E,0x11,0x1F,0x11,0x11,0x11,0x11], // A
+[0x1E,0x11,0x1E,0x11,0x11,0x11,0x1E], // B
+[0x0E,0x11,0x10,0x10,0x10,0x11,0x0E], // C
+[0x1E,0x11,0x11,0x11,0x11,0x11,0x1E], // D
+[0x1F,0x10,0x1C,0x10,0x10,0x10,0x1F], // E
+[0x1F,0x10,0x1C,0x10,0x10,0x10,0x10], // F
+[0x0F,0x10,0x13,0x11,0x11,0x11,0x0E], // G
+[0x11,0x11,0x1F,0x11,0x11,0x11,0x11], // H
+[0x0E,0x04,0x04,0x04,0x04,0x04,0x0E], // I
+[0x01,0x01,0x01,0x01,0x01,0x11,0x0E], // J
+[0x11,0x12,0x1C,0x12,0x11,0x11,0x11], // K
+[0x10,0x10,0x10,0x10,0x10,0x10,0x1F], // L
+[0x11,0x1B,0x15,0x11,0x11,0x11,0x11], // M
+[0x11,0x19,0x15,0x13,0x11,0x11,0x11], // N
+[0x0E,0x11,0x11,0x11,0x11,0x11,0x0E], // O
+[0x1E,0x11,0x1E,0x10,0x10,0x10,0x10], // P
+[0x0E,0x11,0x11,0x11,0x11,0x12,0x0D], // Q
+[0x1E,0x11,0x1E,0x11,0x11,0x11,0x11], // R
+[0x0F,0x10,0x0E,0x01,0x01,0x11,0x0E], // S
+[0x1F,0x04,0x04,0x04,0x04,0x04,0x04], // T
+[0x11,0x11,0x11,0x11,0x11,0x11,0x0E], // U
+[0x11,0x11,0x11,0x11,0x0A,0x0A,0x04], // V
+[0x11,0x11,0x11,0x11,0x15,0x1B,0x11], // W
+[0x11,0x0A,0x04,0x0A,0x11,0x11,0x11], // X
+[0x11,0x0A,0x04,0x04,0x04,0x04,0x04], // Y
+[0x1F,0x01,0x02,0x04,0x08,0x10,0x1F], // Z
+[0x00,0x00,0x00,0x00,0x00,0x04,0x04], // .
+[0x00,0x04,0x04,0x00,0x00,0x04,0x04], // :
+[0x00,0x00,0x1F,0x00,0x00,0x1F,0x00], // =
+[0x00,0x00,0x00,0x00,0x00,0x00,0x1F], // _
+];
+
+// Keycodes are hardcoded because we arent using evdev but raw libc
+// Names of key codes 1..=248, '-' = unnamed.
+const KEY_NAMES: &str = "ESC 1 2 3 4 5 6 7 8 9 0 MINUS EQUAL BACKSPACE TAB Q W E R T Y U I O P LEFTBRACE RIGHTBRACE ENTER LEFTCTRL A S D F G H J K L SEMICOLON APOSTROPHE GRAVE LEFTSHIFT BACKSLASH Z X C V B N M COMMA DOT SLASH RIGHTSHIFT KPASTERISK LEFTALT SPACE CAPSLOCK F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 NUMLOCK SCROLLLOCK KP7 KP8 KP9 KPMINUS KP4 KP5 KP6 KPPLUS KP1 KP2 KP3 KP0 KPDOT - ZENKAKUHANKAKU 102ND F11 F12 RO KATAKANA HIRAGANA HENKAN KATAKANAHIRAGANA MUHENKAN KPJPCOMMA KPENTER RIGHTCTRL KPSLASH SYSRQ RIGHTALT LINEFEED HOME UP PAGEUP LEFT RIGHT END DOWN PAGEDOWN INSERT DELETE MACRO MUTE VOLUMEDOWN VOLUMEUP POWER KPEQUAL KPPLUSMINUS PAUSE SCALE KPCOMMA HANGEUL HANJA YEN LEFTMETA RIGHTMETA COMPOSE STOP AGAIN PROPS UNDO FRONT COPY OPEN PASTE FIND CUT HELP MENU CALC SETUP SLEEP WAKEUP FILE SENDFILE DELETEFILE XFER PROG1 PROG2 WWW MSDOS COFFEE DIRECTION CYCLEWINDOWS MAIL BOOKMARKS COMPUTER BACK FORWARD CLOSECD EJECTCD EJECTCLOSECD NEXTSONG PLAYPAUSE PREVIOUSSONG STOPCD RECORD REWIND PHONE ISO CONFIG HOMEPAGE REFRESH EXIT MOVE EDIT SCROLLUP SCROLLDOWN KPLEFTPAREN KPRIGHTPAREN NEW REDO F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23 F24 - - - - - PLAYCD PAUSECD PROG3 PROG4 DASHBOARD SUSPEND CLOSE PLAY FASTFORWARD BASSBOOST PRINT HP CAMERA SOUND QUESTION EMAIL CHAT SEARCH CONNECT FINANCE SPORT SHOP ALTERASE CANCEL BRIGHTNESSDOWN BRIGHTNESSUP MEDIA SWITCHVIDEOMODE KBDILLUMTOGGLE KBDILLUMDOWN KBDILLUMUP SEND REPLY FORWARDMAIL SAVE DOCUMENTS BATTERY BLUETOOTH WLAN UWB UNKNOWN VIDEO_NEXT VIDEO_PREV BRIGHTNESS_CYCLE BRIGHTNESS_AUTO DISPLAY_OFF WWAN RFKILL MICMUTE";
+const MOUSE_NAMES: [&str; 8] = [
+    "BTN_LEFT", "BTN_RIGHT", "BTN_MIDDLE", "BTN_SIDE", "BTN_EXTRA", "BTN_FORWARD", "BTN_BACK",
+"BTN_TASK",
 ];
 
 //  fixed-capacity buffers
 
-struct SliceWriter<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-}
-
-impl Write for SliceWriter<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let b = s.as_bytes();
-        let n = b.len().min(self.buf.len() - self.pos);
-        self.buf[self.pos..self.pos + n].copy_from_slice(&b[..n]);
-        self.pos += n;
-        Ok(())
-    }
-}
-
 #[derive(Clone, Copy)]
 struct NumField {
-    buf: [u8; 4],
+    buf: [u8; 6],
     len: usize,
 }
 
 impl NumField {
     const fn from_digit(d: u8) -> Self {
-        let mut buf = [0u8; 4];
+        let mut buf = [0u8; 6];
         buf[0] = d;
         Self { buf, len: 1 }
     }
@@ -123,32 +159,59 @@ impl NumField {
         std::str::from_utf8(&self.buf[..self.len]).unwrap_or("0")
     }
 
-    fn parse_u32(&self) -> u32 {
-        self.buf[..self.len]
-        .iter()
-        .fold(0u32, |v, &b| {
-            v.saturating_mul(10).saturating_add((b - b'0') as u32)
-        })
+    /// Integer value, or tenths when `tenths` is set ("1.5" -> 15, "2" -> 20).
+    fn value(&self, tenths: bool) -> u32 {
+        let (mut int, mut frac, mut dot) = (0u32, 0u32, false);
+        for &b in &self.buf[..self.len] {
+            match b {
+                b'.' => dot = true,
+                _ if dot => frac = (b - b'0') as u32,
+                _ => int = int * 10 + (b - b'0') as u32,
+            }
+        }
+        if tenths {
+            int * 10 + frac
+        } else {
+            int
+        }
     }
 
     fn pop(&mut self) -> bool {
-        (self.len > 0).then(|| self.len -= 1).is_some()
+        let had = self.len > 0;
+        self.len = self.len.saturating_sub(1);
+        had
     }
 
-    fn push_digit(&mut self, digit: u8, max_len: usize) -> bool {
-        if max_len == 0 {
-            return false;
-        }
-        if self.as_str() == "0" {
-            self.len = 0;
-        }
-        let cap = max_len.min(self.buf.len());
-        if self.len < cap {
-            self.buf[self.len] = b'0' + digit;
+    fn append(&mut self, ch: u8) -> bool {
+        if self.len < self.buf.len() {
+            self.buf[self.len] = ch;
             self.len += 1;
             true
         } else {
             false
+        }
+    }
+
+    /// Accepts a digit, or '.' (one decimal place) when `decimal` is set.
+    fn push(&mut self, ch: u8, max_int: usize, decimal: bool) -> bool {
+        let dot = self.as_str().find('.');
+        if ch == b'.' {
+            if !decimal || dot.is_some() {
+                return false;
+            }
+            if self.len == 0 {
+                self.append(b'0');
+            }
+            return self.append(b'.');
+        }
+        match dot {
+            Some(d) => self.len == d + 1 && self.append(ch),
+            None => {
+                if self.as_str() == "0" {
+                    self.len = 0;
+                }
+                self.len < max_int && self.append(ch)
+            }
         }
     }
 }
@@ -179,7 +242,9 @@ impl DevName {
 /// A keyboard that is polled by the main thread's epoll loop (no thread of its own).
 struct Reader {
     name: DevName,
-    dev: Device,
+    file: File,
+    /// The kernel dropped events; discard until the next SYN_REPORT, then resync.
+    dropped: bool,
 }
 
 struct DevRegistry {
@@ -211,22 +276,22 @@ impl DevRegistry {
         }
     }
 
-    fn retain_skip<F: FnMut(&str) -> bool>(&mut self, mut keep: F) {
+    fn forget_skip(&mut self, name: &[u8]) {
         for slot in &mut self.skip {
-            if let Some(d) = *slot {
-                if !keep(d.as_str()) {
-                    *slot = None;
-                }
+            if slot.is_some_and(|d| d.as_bytes() == name) {
+                *slot = None;
             }
         }
     }
 
-    fn any_seen(&self) -> bool {
-        !self.readers.is_empty()
-    }
-
-    fn full(&self) -> bool {
-        self.readers.len() >= MAX_DEV_SLOTS
+    fn retain_skip(&mut self) {
+        for slot in &mut self.skip {
+            if let Some(d) = slot {
+                if fs::metadata(format!("/dev/input/{}", d.as_str())).is_err() {
+                    *slot = None;
+                }
+            }
+        }
     }
 }
 
@@ -242,10 +307,39 @@ struct AppState {
     uinput_ok: AtomicBool,
     button_code: AtomicU16,
     hotkey_code: AtomicU16,
+    /// min, sec, ms (in tenths), hold ms, repeat
     vals: [AtomicU32; FIELDS],
     clicks: AtomicU32,
     parker: OnceLock<thread::Thread>,
     wake_fd: AtomicI32,
+}
+
+impl AppState {
+    fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            hold_mode: AtomicBool::new(false),
+            hotkey_held: AtomicBool::new(false),
+            grabbing: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            pointer_inside: AtomicBool::new(false),
+            uinput_ok: AtomicBool::new(false),
+            button_code: AtomicU16::new(BTN_LEFT),
+            hotkey_code: AtomicU16::new(0),
+            vals: [0, 1, 0, 0, 0].map(AtomicU32::new),
+            clicks: AtomicU32::new(0),
+            parker: OnceLock::new(),
+            wake_fd: AtomicI32::new(-1),
+        }
+    }
+
+    /// Press-to-press time. All zero keeps the old 1 ms floor; the smallest
+    /// non-zero value that can be typed is 0.1 ms.
+    fn interval(&self) -> Duration {
+        let v = |i: usize| self.vals[i].load(O::Relaxed) as u64;
+        let us = v(0) * 60_000_000 + v(1) * 1_000_000 + v(MS_FIELD) * 100;
+        Duration::from_micros(if us == 0 { 1_000 } else { us })
+    }
 }
 
 fn wake(state: &AppState) {
@@ -257,27 +351,27 @@ fn wake(state: &AppState) {
 fn notify(state: &AppState) {
     let fd = state.wake_fd.load(O::Relaxed);
     if fd >= 0 {
-        let b = 1u64.to_ne_bytes();
+        let v = 1u64;
         unsafe {
-            libc::write(fd, b.as_ptr().cast(), b.len());
+            libc::write(fd, (&raw const v).cast(), 8);
         }
     }
 }
 
 /// One eventfd,  a single fd, no kernel pipe buffer/page, and repeated notifies coalesce into one counter that single read clears
-fn new_wake_fd() -> std::io::Result<RawFd> {
+fn new_wake_fd() -> io::Result<RawFd> {
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if fd < 0 {
-        Err(std::io::Error::last_os_error())
+        Err(io::Error::last_os_error())
     } else {
         Ok(fd)
     }
 }
 
 fn drain_wake_fd(fd: RawFd) {
-    let mut buf = [0u8; 8];
+    let mut v: u64 = 0;
     unsafe {
-        libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+        libc::read(fd, (&raw mut v).cast(), 8);
     }
 }
 
@@ -302,176 +396,50 @@ fn toggle(state: &AppState) {
 
 // helpers
 
-fn write_key_name(code: u16, out: &mut [u8; 20]) -> &str {
-    if code == 0 {
-        return "NONE";
-    }
-    let mut tmp = [0u8; 24];
-    let mut w = SliceWriter {
-        buf: &mut tmp,
-        pos: 0,
+fn write_key_name(code: u16, out: &mut String) -> &str {
+    let name = match code {
+        0 => Some("NONE"),
+        1..=248 => KEY_NAMES.split(' ').nth(code as usize - 1).filter(|n| *n != "-"),
+        272..=279 => Some(MOUSE_NAMES[code as usize - 272]),
+        464 => Some("FN"),
+        _ => None,
     };
-    let _ = write!(w, "{:?}", KeyCode::new(code));
-    let pos = w.pos;
-    drop(w);
-    let raw = &tmp[..pos];
-    let trimmed = raw.strip_prefix(b"KEY_").unwrap_or(raw);
-    let n = trimmed.len().min(out.len());
-    out[..n].copy_from_slice(&trimmed[..n]);
-    std::str::from_utf8(&out[..n]).unwrap_or("KEY")
+    out.clear();
+    match name {
+        Some(n) => out.push_str(n),
+        None => {
+            let _ = write!(out, "KEY {code}");
+        }
+    }
+    out
 }
 
-fn spawn_small(f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    thread::Builder::new()
-    .stack_size(THREAD_STACK)
-    .spawn(f)
-    .map(|_| ())
-}
-
-fn wait(state: &AppState, dur: Duration) -> bool {
-    let deadline = Instant::now() + dur;
+/// Sleep, then spin the last stretch. Returns false if clicking was stopped.
+fn wait_until(state: &AppState, deadline: Instant) -> bool {
     loop {
         if !state.running.load(O::Relaxed) || state.shutdown.load(O::Relaxed) {
             return false;
         }
-        let now = Instant::now();
-        if now >= deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
             return true;
         }
-        let rem = deadline - now;
-        if rem > Duration::from_millis(2) {
-            thread::park_timeout(rem - Duration::from_millis(2));
+        if rem > SPIN {
+            thread::park_timeout(rem - SPIN);
         } else {
             std::hint::spin_loop();
         }
     }
 }
 
-// SIMD pixel kernels
-
-mod simd {
-    /// Scalar reference: also the fallback on targets without a SIMD path.
-    #[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    pub fn blit_row_k2_scalar(r0: &mut [u32], r1: &mut [u32], bits: u8, c: u32) {
-        for bit in 0..8usize {
-            if (bits >> (7 - bit)) & 1 == 1 {
-                r0[bit * 2] = c;
-                r0[bit * 2 + 1] = c;
-                r1[bit * 2] = c;
-                r1[bit * 2 + 1] = c;
-            }
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    mod arch {
-        use core::arch::x86_64::*;
-
-        #[allow(unused_unsafe)]
-        pub fn fill(dst: &mut [u32], c: u32) {
-            let mut it = dst.chunks_exact_mut(16);
-            unsafe {
-                let v = _mm_set1_epi32(c as i32);
-                for ch in &mut it {
-                    let p = ch.as_mut_ptr().cast::<__m128i>();
-                    _mm_storeu_si128(p, v);
-                    _mm_storeu_si128(p.add(1), v);
-                    _mm_storeu_si128(p.add(2), v);
-                    _mm_storeu_si128(p.add(3), v);
-                }
-            }
-            it.into_remainder().fill(c);
-        }
-
-        /// Draw one glyph row (8 bits) at 2x scale into two pixel rows of 16 px each.
-        /// Set bits are painted with `c`, clear bits leave the destination untouched.
-        #[allow(unused_unsafe)]
-        pub fn blit_row_k2(r0: &mut [u32], r1: &mut [u32], bits: u8, c: u32) {
-            assert!(r0.len() >= 16 && r1.len() >= 16);
-            unsafe {
-                let b = _mm_set1_epi32(bits as i32);
-                let sel_hi = _mm_set_epi32(0x10, 0x20, 0x40, 0x80);
-                let sel_lo = _mm_set_epi32(0x01, 0x02, 0x04, 0x08);
-                let m_hi = _mm_cmpeq_epi32(_mm_and_si128(b, sel_hi), sel_hi);
-                let m_lo = _mm_cmpeq_epi32(_mm_and_si128(b, sel_lo), sel_lo);
-                // each source pixel becomes two destination pixels
-                let m = [
-                    _mm_unpacklo_epi32(m_hi, m_hi),
-                    _mm_unpackhi_epi32(m_hi, m_hi),
-                    _mm_unpacklo_epi32(m_lo, m_lo),
-                    _mm_unpackhi_epi32(m_lo, m_lo),
-                ];
-                let col = _mm_set1_epi32(c as i32);
-                for row in [r0.as_mut_ptr(), r1.as_mut_ptr()] {
-                    let p = row.cast::<__m128i>();
-                    for (i, &mk) in m.iter().enumerate() {
-                        let d = _mm_loadu_si128(p.add(i));
-                        let o = _mm_or_si128(_mm_and_si128(mk, col), _mm_andnot_si128(mk, d));
-                        _mm_storeu_si128(p.add(i), o);
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    mod arch {
-        use core::arch::aarch64::*;
-
-        pub fn fill(dst: &mut [u32], c: u32) {
-            let mut it = dst.chunks_exact_mut(16);
-            unsafe {
-                let v = vdupq_n_u32(c);
-                for ch in &mut it {
-                    let p = ch.as_mut_ptr();
-                    vst1q_u32(p, v);
-                    vst1q_u32(p.add(4), v);
-                    vst1q_u32(p.add(8), v);
-                    vst1q_u32(p.add(12), v);
-                }
-            }
-            it.into_remainder().fill(c);
-        }
-
-        pub fn blit_row_k2(r0: &mut [u32], r1: &mut [u32], bits: u8, c: u32) {
-            assert!(r0.len() >= 16 && r1.len() >= 16);
-            unsafe {
-                const HI: [u32; 4] = [0x80, 0x40, 0x20, 0x10];
-                const LO: [u32; 4] = [0x08, 0x04, 0x02, 0x01];
-                let b = vdupq_n_u32(bits as u32);
-                let m_hi = vtstq_u32(b, vld1q_u32(HI.as_ptr()));
-                let m_lo = vtstq_u32(b, vld1q_u32(LO.as_ptr()));
-                let m = [
-                    vzip1q_u32(m_hi, m_hi),
-                    vzip2q_u32(m_hi, m_hi),
-                    vzip1q_u32(m_lo, m_lo),
-                    vzip2q_u32(m_lo, m_lo),
-                ];
-                let col = vdupq_n_u32(c);
-                for row in [r0.as_mut_ptr(), r1.as_mut_ptr()] {
-                    for (i, &mk) in m.iter().enumerate() {
-                        let p = row.add(i * 4);
-                        vst1q_u32(p, vbslq_u32(mk, col, vld1q_u32(p)));
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    mod arch {
-        pub fn fill(dst: &mut [u32], c: u32) {
-            dst.fill(c);
-        }
-        pub fn blit_row_k2(r0: &mut [u32], r1: &mut [u32], bits: u8, c: u32) {
-            super::blit_row_k2_scalar(r0, r1, bits, c);
-        }
-    }
-
-    pub use arch::{blit_row_k2, fill};
-}
-
 // drawing
+
+/// Blend `src` over `dst`, `a` in 0..=256.
+fn mix(dst: u32, src: u32, a: u32) -> u32 {
+    let rb = ((src & 0xFF00FF) * a + (dst & 0xFF00FF) * (256 - a)) >> 8;
+    let g = ((src & 0x00FF00) * a + (dst & 0x00FF00) * (256 - a)) >> 8;
+    0xFF00_0000 | (rb & 0xFF00FF) | (g & 0x00FF00)
+}
 
 struct Canvas<'a> {
     w: i32,
@@ -487,7 +455,37 @@ impl Canvas<'_> {
         }
         for j in y.max(0)..(y + h).min(self.h) {
             let o = (j * self.w) as usize;
-            simd::fill(&mut self.px[o + x0 as usize..o + x1 as usize], c);
+            self.px[o + x0 as usize..o + x1 as usize].fill(c);
+        }
+    }
+
+    fn blend(&mut self, x: i32, y: i32, c: u32, a: u32) {
+        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+            let p = &mut self.px[(y * self.w + x) as usize];
+            *p = mix(*p, c, a);
+        }
+    }
+
+    /// Anti-aliased rounded rectangle. No allocation, no lookup tables.
+    fn round_rect(&mut self, r: Rect, radius: i32, c: u32) {
+        let Rect { x, y, w, h } = r;
+        let k = radius.min(w / 2).min(h / 2);
+        self.rect(x, y + k, w, h - 2 * k, c);
+        for j in 0..k {
+            let (top, bot) = (y + j, y + h - 1 - j);
+            self.rect(x + k, top, w - 2 * k, 1, c);
+            self.rect(x + k, bot, w - 2 * k, 1, c);
+            for i in 0..k {
+                let (dx, dy) = ((k - i) as f32 - 0.5, (k - j) as f32 - 0.5);
+                let cover = (k as f32 + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                let a = (cover * 256.0) as u32;
+                if a == 0 {
+                    continue;
+                }
+                for (px, py) in [(x + i, top), (x + w - 1 - i, top), (x + i, bot), (x + w - 1 - i, bot)] {
+                    self.blend(px, py, c, a);
+                }
+            }
         }
     }
 
@@ -495,43 +493,24 @@ impl Canvas<'_> {
         self.text_k(x, y, s, c, S);
     }
 
-    /// 2x glyph fast path: fully inside the canvas only, otherwise caller falls back.
-    fn glyph_k2(&mut self, x: i32, y: i32, g: &[u8; 6], c: u32) -> bool {
-        if x < 0 || y < 0 || x + 16 > self.w || y + 12 > self.h {
-            return false;
-        }
-        let (x, y, w) = (x as usize, y as usize, self.w as usize);
-        for (r, &bits) in g.iter().enumerate() {
-            if bits == 0 {
-                continue;
-            }
-            let o = (y + r * 2) * w + x;
-            let (a, b) = self.px[o..o + w + 16].split_at_mut(w);
-            simd::blit_row_k2(&mut a[..16], &mut b[..16], bits, c);
-        }
-        true
-    }
-
     fn text_k(&mut self, mut x: i32, y: i32, s: &str, c: u32, k: i32) {
         for ch in s.bytes().map(|b| b.to_ascii_uppercase()) {
-            if (0x20..0x60).contains(&ch) {
-                let g = &GLYPH[(ch - 0x20) as usize];
-                if !(k == 2 && self.glyph_k2(x, y, g, c)) {
-                    self.glyph_scalar(x, y, g, c, k);
+            if let Some(i) = CHARS.iter().position(|&g| g == ch) {
+                for (row, &bits) in GLYPH[i].iter().enumerate() {
+                    for bit in 0..5 {
+                        if bits & (0x10 >> bit) != 0 {
+                            self.rect(x + bit * k, y + row as i32 * k, k, k, c);
+                        }
+                    }
                 }
             }
-            x += 8 * k;
+            x += 6 * k;
         }
     }
 
-    fn glyph_scalar(&mut self, x: i32, y: i32, g: &[u8; 6], c: u32, k: i32) {
-        for (r, row) in g.iter().enumerate() {
-            for bit in 0..8i32 {
-                if (row >> (7 - bit)) & 1 == 1 {
-                    self.rect(x + bit * k, y + r as i32 * k, k, k, c);
-                }
-            }
-        }
+    fn text_center(&mut self, r: Rect, s: &str, c: u32, k: i32) {
+        let tw = s.len() as i32 * 6 * k - k;
+        self.text_k(r.x + (r.w - tw) / 2, r.y + (r.h - 7 * k) / 2, s, c, k);
     }
 }
 
@@ -544,6 +523,10 @@ struct Rect {
 }
 
 impl Rect {
+    const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
     fn hit(&self, x: i32, y: i32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
@@ -561,86 +544,34 @@ enum Hit {
 
 type Hits = [Option<(Rect, Hit)>; MAX_HITS];
 
-fn push_hit(hits: &mut Hits, r: Rect, h: Hit) {
+fn button(c: &mut Canvas, hits: &mut Hits, r: Rect, label: &str, hit: Hit, bg: u32) {
+    c.round_rect(r, RADIUS, bg);
+    c.text_center(r, label, WHITE, S);
     if let Some(slot) = hits.iter_mut().find(|s| s.is_none()) {
-        *slot = Some((r, h));
+        *slot = Some((r, hit));
     }
 }
 
-fn radio(c: &mut Canvas, hits: &mut Hits, x: i32, y: i32, label: &str, idx: usize, on: bool) {
-    c.text(x, y, if on { "(X)" } else { "( )" }, if on { CYAN } else { MUT });
-    c.text(x + 4 * CW, y, label, WHITE);
-    let w = (4 + label.len() as i32) * CW;
-    push_hit(
-        hits,
-        Rect {
-            x: x - 4,
-            y: y - 4,
-            w: w + 8,
-            h: 20,
-        },
-        Hit::Radio(idx),
-    );
-}
+fn field(c: &mut Canvas, hits: &mut Hits, y: i32, label: &str, id: usize, val: &str, focus: usize) {
+    let r = Rect::new(PAD_X + 8 * CW, y, BOX_CHARS * CW + 16, 24);
+    c.text(PAD_X, y + 5, label, WHITE);
 
-fn button(c: &mut Canvas, hits: &mut Hits, x: i32, y: i32, label: &str, hit: Hit, bg: u32) {
-    let w = label.len() as i32 * CW + 12;
-    c.rect(x - 6, y - 4, w, 20, bg);
-    c.text(x, y, label, WHITE);
-    push_hit(
-        hits,
-        Rect {
-            x: x - 6,
-            y: y - 4,
-            w,
-            h: 20,
-        },
-        hit,
-    );
-}
+    let vc = if focus == id {
+        c.round_rect(r, 8, CYAN);
+        c.round_rect(Rect::new(r.x + 2, r.y + 2, r.w - 4, r.h - 4), 6, SURF);
+        CYAN
+    } else {
+        c.round_rect(r, 8, SURF);
+        WHITE
+    };
 
-fn field(
-    c: &mut Canvas,
-    hits: &mut Hits,
-    x: i32,
-    y: i32,
-    label: &str,
-    id: usize,
-    val: &str,
-    focus: usize,
-) {
-    let n = MAXW[id];
-    let ni = n as i32;
-    let bx = x + label.len() as i32 * CW;
-    let (bc, vc) = if focus == id { (CYAN, CYAN) } else { (MUT, WHITE) };
+    // right-aligned
+    let tw = val.len() as i32 * CW - S;
+    c.text(r.x + r.w - 8 - tw, y + 5, val, vc);
 
-    c.text(x, y, label, WHITE);
-    c.rect(bx - 2, y - 4, (ni + 2) * CW + 4, 20, SURF);
-    c.text(bx, y, "[", bc);
-
-    let pad_buf = [b' '; 4];
-    let pad = n.saturating_sub(val.len()).min(4);
-    if pad > 0 {
-        c.text(
-            bx + CW,
-            y,
-            std::str::from_utf8(&pad_buf[..pad]).unwrap_or(""),
-               vc,
-        );
+    if let Some(slot) = hits.iter_mut().find(|s| s.is_none()) {
+        *slot = Some((r, Hit::Field(id)));
     }
-    c.text(bx + (1 + pad as i32) * CW, y, val, vc);
-    c.text(bx + (ni + 1) * CW, y, "]", bc);
-
-    push_hit(
-        hits,
-        Rect {
-            x: bx - 2,
-            y: y - 4,
-            w: (ni + 2) * CW + 4,
-             h: 20,
-        },
-        Hit::Field(id),
-    );
 }
 
 fn render(
@@ -651,85 +582,62 @@ fn render(
     focus: usize,
 ) {
     let o = O::Relaxed;
-    simd::fill(c.px, BLACK);
+    c.px.fill(BG);
 
     let running = st.running.load(o);
     let hold_mode = st.hold_mode.load(o);
-    let grabbing = st.grabbing.load(o);
     let right = st.button_code.load(o) == BTN_RIGHT;
     let hk = st.hotkey_code.load(o);
+    let full = W - PAD_X * 2;
+    let half = (full - 8) / 2;
+    let on = |b: bool| if b { ACCENT } else { SURF };
 
-    c.text(PAD_X, 12, "BUTTON", CYAN);
-    radio(c, hits, PAD_X, 34, "LEFT", 0, !right);
-    radio(c, hits, COL_2, 34, "RIGHT", 1, right);
+    c.text(PAD_X, 10, "BUTTON", CYAN);
+    button(c, hits, Rect::new(PAD_X, 30, half, 26), "LEFT", Hit::Radio(0), on(!right));
+    button(c, hits, Rect::new(PAD_X + half + 8, 30, half, 26), "RIGHT", Hit::Radio(1), on(right));
 
-    c.text(PAD_X, 64, "INTERVAL", CYAN);
-    field(c, hits, PAD_X, 86, "MIN ", 0, fields[0].as_str(), focus);
-    field(c, hits, PAD_X, 110, "SEC ", 1, fields[1].as_str(), focus);
-    field(c, hits, PAD_X, 134, "MS  ", 2, fields[2].as_str(), focus);
+    c.text(PAD_X, 66, "INTERVAL", CYAN);
+    for (id, (y, label)) in [(86, "MIN"), (112, "SEC"), (138, "MS"), (168, "HOLD MS"), (194, "REPEAT")]
+        .into_iter()
+        .enumerate()
+        {
+            field(c, hits, y, label, id, fields[id].as_str(), focus);
+        }
+        c.text(W - PAD_X - 5 * CW + S, 199, "0=INF", MUT);
 
-    field(c, hits, PAD_X, 164, "HOLD MS ", 3, fields[3].as_str(), focus);
-    field(c, hits, PAD_X, 190, "REPEAT  ", 4, fields[4].as_str(), focus);
-    c.text(COL_2 + 96, 190, "0=INF", MUT);
-
-    c.text(PAD_X, 220, "HOTKEY", CYAN);
+    c.text(PAD_X, 229, "HOTKEY", CYAN);
     button(
         c,
         hits,
-        COL_2,
-        220,
-        if hold_mode { "HOLD:ON" } else { "HOLD:OFF" },
-            Hit::ToggleHold,
+        Rect::new(W - PAD_X - 116, 224, 116, 24),
+           if hold_mode { "HOLD:ON" } else { "HOLD:OFF" },
+               Hit::ToggleHold,
            if hold_mode { BTN_GREEN } else { BTN_GRAY },
     );
 
-    let mut key_buf = [0u8; 20];
-    let (txt, col) = if grabbing {
+    let mut key_buf = String::new();
+    let (txt, col) = if st.grabbing.load(o) {
         ("...", YEL)
-    } else if hk == 0 {
-        ("NONE", MUT)
     } else {
-        (write_key_name(hk, &mut key_buf), CYAN)
+        let col = if hk == 0 { MUT } else { CYAN };
+        (write_key_name(hk, &mut key_buf), col)
     };
+    // long key names drop to 1x so they never run under the buttons
+    let k = if txt.len() > 9 { 1 } else { S };
+    c.text_k(PAD_X, 254 + (24 - 7 * k) / 2, txt, col, k);
 
-    c.text(PAD_X, 246, txt, col);
-    button(c, hits, COL_2, 246, "SET", Hit::SetHk, BTN_GRAY);
-    button(c, hits, COL_3, 246, "CLEAR", Hit::ClearHk, BTN_GRAY);
+    let clear_x = W - PAD_X - 76;
+    button(c, hits, Rect::new(clear_x - 58, 254, 52, 24), "SET", Hit::SetHk, BTN_GRAY);
+    button(c, hits, Rect::new(clear_x, 254, 76, 24), "CLEAR", Hit::ClearHk, BTN_GRAY);
 
     let (bg, label) = if running {
         (BTN_RED, "STOP")
     } else {
         (BTN_GREEN, "START")
     };
-
-    let bw = W - PAD_X * 2;
-    let bh = 38;
-    let by = 292;
-
-    c.rect(PAD_X, by, bw, bh, bg);
-
-    let action_scale = 3;
-    let tw = 8 * action_scale * label.len() as i32;
-    let th = 6 * action_scale;
-
-    c.text_k(
-        PAD_X + (bw - tw) / 2,
-             by + (bh - th) / 2,
-             label,
-             WHITE,
-             action_scale,
-    );
-
-    push_hit(
-        hits,
-        Rect {
-            x: PAD_X,
-            y: by,
-            w: bw,
-            h: bh,
-        },
-        Hit::Start,
-    );
+    let r = Rect::new(PAD_X, 288, full, 40);
+    button(c, hits, r, "", Hit::Start, bg);
+    c.text_center(r, label, WHITE, 3);
 }
 
 // app
@@ -787,9 +695,7 @@ impl App {
                 if st.uinput_ok.load(O::Relaxed) {
                     toggle(&st);
                 } else {
-                    eprintln!(
-                        "[rlicker] UINPUT UNAVAILABLE: NEED WRITE ACCESS TO /DEV/UINPUT."
-                    );
+                    eprintln!("[rlicker] UINPUT UNAVAILABLE: NEED WRITE ACCESS TO /DEV/UINPUT.");
                 }
             }
 
@@ -822,43 +728,43 @@ impl App {
 
             None => {}
         }
-
-        notify(&st);
     }
 
     fn store_field(&self, id: usize) {
-        self.state.vals[id].store(self.fields[id].parse_u32(), O::Relaxed);
+        let v = self.fields[id].value(id == MS_FIELD);
+        self.state.vals[id].store(v, O::Relaxed);
     }
 
     fn on_key(&mut self, key: u32) {
-        if self.state.grabbing.load(O::Relaxed) || FIELDS == 0 {
+        if self.state.grabbing.load(O::Relaxed) {
             return;
         }
 
         let id = self.focus % FIELDS;
 
-        let digit: u8 = match key {
-            14 | 22 => {
+        let ch: u8 = match key {
+            14 => {
                 if self.fields[id].pop() {
                     self.store_field(id);
                 }
                 return;
             }
 
-            15 | 23 => {
+            15 => {
                 self.focus = (id + 1) % FIELDS;
                 return;
             }
 
-            2..=10 => (key - 1) as u8,
-            11 | 82 => 0,
-            71..=73 => (key - 64) as u8,
-            75..=77 => (key - 71) as u8,
-            79..=81 => (key - 78) as u8,
+            2..=10 => b'0' + (key - 1) as u8,
+            11 | 82 => b'0',
+            71..=73 => b'0' + (key - 64) as u8,
+            75..=77 => b'0' + (key - 71) as u8,
+            79..=81 => b'0' + (key - 78) as u8,
+            51 | 52 | 83 => b'.', // comma, period, keypad decimal
             _ => return,
         };
 
-        if self.fields[id].push_digit(digit, MAXW.get(id).copied().unwrap_or(0)) {
+        if self.fields[id].push(ch, MAXW[id], id == MS_FIELD) {
             self.store_field(id);
         }
     }
@@ -880,7 +786,6 @@ impl Drop for App {
             unsafe {
                 libc::munmap(self.pixels.cast(), self.map_size);
             }
-            self.pixels = std::ptr::null_mut();
         }
     }
 }
@@ -1005,11 +910,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 (app.ppx, app.ppy) = (surface_x as i32, surface_y as i32);
             }
 
-            wl_pointer::Event::Button {
-                button,
-                state,
-                ..
-            } => {
+            wl_pointer::Event::Button { button, state, .. } => {
                 if button == BTN_LEFT as u32
                     && state == WEnum::Value(wl_pointer::ButtonState::Pressed)
                     {
@@ -1048,29 +949,74 @@ delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore ZxdgDecorationManagerV1);
 delegate_noop!(App: ignore ZxdgToplevelDecorationV1);
 
-// worker threads
+// uinput (replaces the evdev crate)
+
+fn ioctl_int(fd: RawFd, req: libc::Ioctl, v: libc::c_int) -> bool {
+    unsafe { libc::ioctl(fd, req, v) >= 0 }
+}
+
+fn create_uinput() -> io::Result<File> {
+    let file = OpenOptions::new().write(true).open("/dev/uinput")?;
+    let fd = file.as_raw_fd();
+    let kind = b'U' as u32;
+    let set_ev = libc::_IOW::<libc::c_int>(kind, 100);
+    let set_key = libc::_IOW::<libc::c_int>(kind, 101);
+
+    let mut setup: libc::uinput_setup = unsafe { std::mem::zeroed() };
+    setup.id = libc::input_id {
+        bustype: 0x03, // USB
+        vendor: 0x1234,
+        product: 0x5678,
+        version: 0x111,
+    };
+    for (d, &s) in setup.name.iter_mut().zip(b"rlicker-uinput") {
+        *d = s as libc::c_char;
+    }
+
+    let ok = ioctl_int(fd, set_ev, EV_KEY as _)
+    && ioctl_int(fd, set_key, BTN_LEFT as _)
+    && ioctl_int(fd, set_key, BTN_RIGHT as _)
+    && unsafe {
+        libc::ioctl(fd, libc::_IOW::<libc::uinput_setup>(kind, 3), &raw const setup) >= 0
+        && libc::ioctl(fd, libc::_IO(kind, 1)) >= 0 // UI_DEV_CREATE
+    };
+
+    // closing the file destroys the virtual device and releases held buttons
+    if ok {
+        Ok(file)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn input_event(type_: u16, code: u16, value: i32) -> libc::input_event {
+    let mut ev: libc::input_event = unsafe { std::mem::zeroed() };
+    (ev.type_, ev.code, ev.value) = (type_, code, value);
+    ev
+}
+
+/// Writes all events with a single syscall.
+fn emit(mut dev: &File, events: &[libc::input_event]) {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), size_of_val(events))
+    };
+    let _ = dev.write_all(bytes);
+}
+
+// worker thread
 
 fn clicker_loop(state: Arc<AppState>) {
     let _ = state.parker.set(thread::current());
 
-    let built = (|| -> Result<VirtualDevice, &'static str> {
-        let mut keys = AttributeSet::<KeyCode>::new();
-        keys.insert(KeyCode::BTN_LEFT);
-        keys.insert(KeyCode::BTN_RIGHT);
+    // default timer slack is 50 us, which is half of a 0.1 ms interval
+    unsafe {
+        libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong);
+    }
 
-        VirtualDevice::builder()
-        .map_err(|_| "UINPUT BUILDER FAILED")?
-        .name("rlicker-uinput")
-        .with_keys(&keys)
-        .map_err(|_| "UINPUT WITH_KEYS FAILED")?
-        .build()
-        .map_err(|_| "UINPUT UNAVAILABLE: NEED WRITE ACCESS TO /DEV/UINPUT.")
-    })();
-
-    let mut device = match built {
+    let device = match create_uinput() {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("[rlicker] {e}");
+            eprintln!("[rlicker] UINPUT UNAVAILABLE: NEED WRITE ACCESS TO /DEV/UINPUT. ({e})");
             return;
         }
     };
@@ -1078,63 +1024,61 @@ fn clicker_loop(state: Arc<AppState>) {
     state.uinput_ok.store(true, O::Relaxed);
     notify(&state);
 
-    let v = |i: usize| state.vals[i].load(O::Relaxed) as u64;
+    let v = |i: usize| state.vals[i].load(O::Relaxed);
+    let syn = input_event(EV_SYN, SYN_REPORT, 0);
+    // scheduled time of the next press; None = press immediately
+    let mut next: Option<Instant> = None;
 
-    loop {
-        if state.shutdown.load(O::Relaxed) {
-            return;
-        }
-
-        if !state.running.load(O::Relaxed) {
-            thread::park_timeout(Duration::from_secs(1));
-            continue;
-        }
-
-        if state.pointer_inside.load(O::Relaxed) {
-            thread::park_timeout(Duration::from_millis(100));
+    while !state.shutdown.load(O::Relaxed) {
+        if !state.running.load(O::Relaxed) || state.pointer_inside.load(O::Relaxed) {
+            next = None;
+            thread::park(); // no idle wakeups; every state change unparks
             continue;
         }
 
         let btn = state.button_code.load(O::Relaxed);
-        let t0 = Instant::now();
+        let at = next.unwrap_or_else(Instant::now);
+        let press = input_event(EV_KEY, btn, 1);
+        let release = input_event(EV_KEY, btn, 0);
 
-        let _ = device.emit(&[InputEvent::new(EventType::KEY.0, btn, 1)]);
-
-        let hold = v(3);
+        let hold = v(3) as u64;
         if hold > 0 {
-            wait(&state, Duration::from_millis(hold));
+            emit(&device, &[press, syn]);
+            wait_until(&state, Instant::now() + Duration::from_millis(hold));
+            emit(&device, &[release, syn]);
+        } else {
+            emit(&device, &[press, syn, release, syn]);
         }
-
-        let _ = device.emit(&[InputEvent::new(EventType::KEY.0, btn, 0)]);
 
         if !state.running.load(O::Relaxed) {
             continue;
         }
 
-        let n = state.clicks.fetch_add(1, O::Relaxed) + 1;
-        let limit = v(4) as u32;
+        let n = state.clicks.fetch_add(1, O::Relaxed).wrapping_add(1);
+        let limit = v(4);
 
         if limit > 0 && n >= limit {
             set_running(&state, false);
             continue;
         }
 
-        let interval = (v(0) * 60_000 + v(1) * 1_000 + v(2)).max(1);
-        let target = Duration::from_millis(interval);
-        let spent = t0.elapsed();
+        // absolute deadlines: wake-up latency never accumulates into drift
+        let interval = state.interval();
+        let deadline = at + interval;
 
-        if target > spent {
-            wait(&state, target - spent);
-        }
+        next = (wait_until(&state, deadline)
+        // if we fell a whole interval behind, resync instead of bursting
+        && Instant::now() < deadline + interval)
+        .then_some(deadline);
     }
 }
 
-fn handle_ev(state: &AppState, ev: InputEvent) {
-    if ev.event_type() != EventType::KEY {
+// keyboards
+
+fn handle_ev(state: &AppState, type_: u16, code: u16, value: i32) {
+    if type_ != EV_KEY {
         return;
     }
-
-    let (code, value) = (ev.code(), ev.value());
 
     if state.grabbing.load(O::SeqCst) {
         if value == 1 {
@@ -1173,6 +1117,29 @@ fn handle_ev(state: &AppState, ev: InputEvent) {
     }
 }
 
+/// Reads a key bitmap ioctl and tests one bit.
+fn key_bit(fd: RawFd, req: libc::Ioctl, code: u16) -> Option<bool> {
+    let mut bits = [0u8; KEY_BYTES];
+    if unsafe { libc::ioctl(fd, req, bits.as_mut_ptr()) } < 0 {
+        return None;
+    }
+    let byte = bits.get(code as usize / 8)?;
+    Some(byte & (1 << (code % 8)) != 0)
+}
+
+/// After dropped events, make sure a hold-mode release was not lost.
+fn resync(state: &AppState, fd: RawFd) {
+    let hk = state.hotkey_code.load(O::SeqCst);
+    let get_key = libc::_IOR::<[u8; KEY_BYTES]>(b'E' as u32, 0x18); // EVIOCGKEY
+    if hk != 0
+        && key_bit(fd, get_key, hk) == Some(false)
+        && state.hotkey_held.swap(false, O::SeqCst)
+        && state.hold_mode.load(O::SeqCst)
+        {
+            set_running(state, false);
+        }
+}
+
 fn epoll_add(ep: RawFd, fd: RawFd) -> bool {
     let mut ev = libc::epoll_event {
         events: libc::EPOLLIN as u32,
@@ -1183,23 +1150,36 @@ fn epoll_add(ep: RawFd, fd: RawFd) -> bool {
 
 /// Nonblocking drain of 1 readable keyboard return false when device gone
 fn pump_reader(state: &AppState, r: &mut Reader) -> bool {
-    match r.dev.fetch_events() {
-        Ok(events) => {
-            for event in events {
-                handle_ev(state, event);
+    const SIZE: usize = size_of::<libc::input_event>();
+    let mut events = [input_event(0, 0, 0); 32];
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(events.as_mut_ptr().cast::<u8>(), 32 * SIZE)
+    };
+
+    match r.file.read(bytes) {
+        Ok(n) if n > 0 => {
+            for ev in &events[..n / SIZE] {
+                if ev.type_ == EV_SYN && ev.code == SYN_DROPPED {
+                    r.dropped = true;
+                } else if !r.dropped {
+                    handle_ev(state, ev.type_, ev.code, ev.value);
+                } else if ev.type_ == EV_SYN && ev.code == SYN_REPORT {
+                    r.dropped = false;
+                    resync(state, r.file.as_raw_fd());
+                }
             }
             true
         }
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
-        Err(e) => {
-            eprintln!("[rlicker] Keyboard reader stopped: {}: {e}", r.name.as_str());
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+        res => {
+            eprintln!("[rlicker] Keyboard reader stopped: {}: {res:?}", r.name.as_str());
             false
         }
     }
 }
 
 fn drop_reader(state: &AppState, reg: &mut DevRegistry, ep: RawFd, fd: RawFd) {
-    let Some(pos) = reg.readers.iter().position(|r| r.dev.as_raw_fd() == fd) else {
+    let Some(pos) = reg.readers.iter().position(|r| r.file.as_raw_fd() == fd) else {
         return;
     };
 
@@ -1208,7 +1188,7 @@ fn drop_reader(state: &AppState, reg: &mut DevRegistry, ep: RawFd, fd: RawFd) {
     }
     drop(reg.readers.swap_remove(pos)); // closes the fd
 
-    if !reg.any_seen() {
+    if reg.readers.is_empty() {
         state.hotkey_held.store(false, O::SeqCst);
 
         if state.hold_mode.load(O::Relaxed) {
@@ -1220,27 +1200,14 @@ fn drop_reader(state: &AppState, reg: &mut DevRegistry, ep: RawFd, fd: RawFd) {
 }
 
 fn scan_devices(state: &AppState, reg: &mut DevRegistry, ep: RawFd) {
-    let mut path_buf = [0u8; 40];
-    let prefix = b"/dev/input/";
-
-    reg.retain_skip(|n| {
-        let nb = n.as_bytes();
-        let total = prefix.len() + nb.len();
-
-        if total > path_buf.len() {
-            return false;
-        }
-
-        path_buf[..prefix.len()].copy_from_slice(prefix);
-        path_buf[prefix.len()..total].copy_from_slice(nb);
-
-        let s = std::str::from_utf8(&path_buf[..total]).unwrap_or("");
-        Path::new(s).exists()
-    });
+    reg.retain_skip();
 
     let Ok(rd) = fs::read_dir("/dev/input") else {
         return;
     };
+
+    // EVIOCGBIT(EV_KEY)
+    let key_caps = libc::_IOR::<[u8; KEY_BYTES]>(b'E' as u32, 0x20 + EV_KEY as u32);
 
     for e in rd.flatten() {
         if state.shutdown.load(O::Relaxed) {
@@ -1254,32 +1221,68 @@ fn scan_devices(state: &AppState, reg: &mut DevRegistry, ep: RawFd) {
             continue;
         }
 
-        if reg.contains_skip(nb) || reg.contains_seen(nb) || reg.full() {
+        if reg.contains_skip(nb) || reg.contains_seen(nb) || reg.readers.len() >= MAX_DEV_SLOTS {
             continue;
         }
 
-        let Ok(dev) = Device::open(e.path()) else {
+        let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(e.path())
+        else {
             continue;
         };
 
-        if !dev
-            .supported_keys()
-            .is_some_and(|k| k.contains(KeyCode::KEY_ENTER))
-            {
-                reg.insert_skip(nb);
-                continue;
-            }
+        if key_bit(file.as_raw_fd(), key_caps, KEY_ENTER) != Some(true) {
+            reg.insert_skip(nb);
+            continue;
+        }
 
-            let name = DevName::from_bytes(nb);
+        let name = DevName::from_bytes(nb);
         eprintln!("[rlicker] Keyboard detected: {}", name.as_str());
 
-        if dev.set_nonblocking(true).is_err() || !epoll_add(ep, dev.as_raw_fd()) {
+        if !epoll_add(ep, file.as_raw_fd()) {
             eprintln!("[rlicker] Failed to start keyboard reader: {}", name.as_str());
             continue;
         }
 
         eprintln!("[rlicker] Keyboard reader started: {}", name.as_str());
-        reg.readers.push(Reader { name, dev });
+        reg.readers.push(Reader {
+            name,
+            file,
+            dropped: false,
+        });
+    }
+}
+
+/// inotify on /dev/input, so hotplug needs no periodic wakeups.
+fn watch_input() -> Option<File> {
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let mask = libc::IN_CREATE | libc::IN_ATTRIB | libc::IN_DELETE;
+    let wd = unsafe { libc::inotify_add_watch(fd, c"/dev/input".as_ptr(), mask) };
+    (wd >= 0).then_some(file)
+}
+
+/// Drains inotify and un-skips any node that was created or removed.
+fn drain_inotify(mut file: &File, reg: &mut DevRegistry) {
+    let mut buf = [0u8; 512];
+    while let Ok(n @ 16..) = file.read(&mut buf) {
+        let mut at = 0;
+        // struct inotify_event { wd, mask, cookie, len: u32, name[len] }
+        while at + 16 <= n {
+            let word = |o: usize| u32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+            let (mask, len) = (word(at + 4), word(at + 12) as usize);
+            let end = (at + 16 + len).min(n);
+            let name = buf[at + 16..end].split(|&b| b == 0).next().unwrap_or(&[]);
+            if mask & (libc::IN_CREATE | libc::IN_DELETE) != 0 {
+                reg.forget_skip(name);
+            }
+            at = end;
+        }
     }
 }
 
@@ -1364,32 +1367,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     pool.destroy();
     drop(owned);
 
-    let state = Arc::new(AppState {
-        running: AtomicBool::new(false),
-                         hold_mode: AtomicBool::new(false),
-                         hotkey_held: AtomicBool::new(false),
-                         grabbing: AtomicBool::new(false),
-                         shutdown: AtomicBool::new(false),
-                         pointer_inside: AtomicBool::new(false),
-                         uinput_ok: AtomicBool::new(false),
-                         button_code: AtomicU16::new(BTN_LEFT),
-                         hotkey_code: AtomicU16::new(0),
-                         vals: [
-                             AtomicU32::new(0),
-                         AtomicU32::new(1),
-                         AtomicU32::new(0),
-                         AtomicU32::new(0),
-                         AtomicU32::new(0),
-                         ],
-                         clicks: AtomicU32::new(0),
-                         parker: OnceLock::new(),
-                         wake_fd: AtomicI32::new(-1),
-    });
+    let state = Arc::new(AppState::new());
 
     let wake_fd = new_wake_fd().map_err(|e| format!("eventfd failed: {e}"))?;
     state.wake_fd.store(wake_fd, O::Relaxed);
 
-    spawn_small({
+    let clicker = thread::Builder::new().stack_size(THREAD_STACK).spawn({
         let s = state.clone();
         move || clicker_loop(s)
     })?;
@@ -1406,6 +1389,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("epoll_ctl failed".into());
     }
 
+    // watch before the first scan so nothing can slip in between
+    let inotify = watch_input().filter(|f| epoll_add(epfd, f.as_raw_fd()));
+    let ino_fd = inotify.as_ref().map_or(-1, |f| f.as_raw_fd());
+
     let mut reg = DevRegistry::new();
     scan_devices(&state, &mut reg, epfd);
 
@@ -1418,13 +1405,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         pointer: None,
         keyboard: None,
         configured: false,
-        fields: [
-            NumField::from_digit(b'0'),
-            NumField::from_digit(b'1'),
-            NumField::from_digit(b'0'),
-            NumField::from_digit(b'0'),
-            NumField::from_digit(b'0'),
-        ],
+        fields: [b'0', b'1', b'0', b'0', b'0'].map(NumField::from_digit),
         focus: 0,
         ppx: 0,
         ppy: 0,
@@ -1434,6 +1415,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     app.surface.commit();
 
+    // only used if inotify is unavailable
     let mut next_scan = Instant::now() + Duration::from_secs(3);
 
     while !app.quit {
@@ -1448,8 +1430,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         };
 
-        let rem = next_scan.saturating_duration_since(Instant::now());
-        let timeout = rem.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+        let timeout = if inotify.is_some() {
+            -1
+        } else {
+            let rem = next_scan.saturating_duration_since(Instant::now());
+            rem.as_nanos().div_ceil(1_000_000) as i32
+        };
 
         let mut evs = [libc::epoll_event { events: 0, u64: 0 }; MAX_EPOLL_EVENTS];
         let n = unsafe {
@@ -1459,9 +1445,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         if n < 0 {
             drop(guard);
 
-            let err = std::io::Error::last_os_error();
+            let err = io::Error::last_os_error();
 
-            if err.kind() == std::io::ErrorKind::Interrupted {
+            if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
 
@@ -1476,8 +1462,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             match guard.read() {
                 Ok(_) => {}
 
-                Err(WaylandError::Io(e))
-                if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
 
                 Err(e) => {
                     cleanup_fds(&state, wake_fd);
@@ -1492,31 +1477,38 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         if has(wake_fd) {
             drain_wake_fd(wake_fd);
-
             dirty = true;
         }
 
         // keyboards handled inline on this thread no per-device threads
         for e in ready {
             let fd = e.u64 as RawFd;
-            if fd == wl_fd || fd == wake_fd {
+            if fd == wl_fd || fd == wake_fd || fd == ino_fd {
                 continue;
             }
 
             let alive = reg
             .readers
             .iter_mut()
-            .find(|r| r.dev.as_raw_fd() == fd)
-            .map_or(true, |r| pump_reader(&state, r));
+            .find(|r| r.file.as_raw_fd() == fd)
+            .is_none_or(|r| pump_reader(&state, r));
 
             if !alive {
                 drop_reader(&state, &mut reg, epfd, fd);
             }
         }
 
-        if Instant::now() >= next_scan {
-            scan_devices(&state, &mut reg, epfd);
-            next_scan = Instant::now() + Duration::from_secs(3);
+        // after the keyboards, so a new device cannot reuse a ready fd number
+        match &inotify {
+            Some(f) if has(ino_fd) => {
+                drain_inotify(f, &mut reg);
+                scan_devices(&state, &mut reg, epfd);
+            }
+            None if Instant::now() >= next_scan => {
+                scan_devices(&state, &mut reg, epfd);
+                next_scan = Instant::now() + Duration::from_secs(3);
+            }
+            _ => {}
         }
 
         if dirty {
@@ -1525,6 +1517,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     cleanup_fds(&state, wake_fd);
+    // let the clicker release a held button before the process exits
+    clicker.thread().unpark();
+    let _ = clicker.join();
     drop(app);
 
     Ok(())
@@ -1534,14 +1529,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
 
-    fn canvas_pair() -> (Vec<u32>, Vec<u32>) {
-        let mut a = vec![0u32; (W * H) as usize];
-        for (i, p) in a.iter_mut().enumerate() {
-            *p = (i as u32).wrapping_mul(2654435761) | 0xFF00_0000;
-        }
-        (a.clone(), a)
-    }
-
     fn readable(fd: RawFd) -> bool {
         let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         unsafe { libc::poll(&mut p, 1, 0) == 1 && p.revents & libc::POLLIN != 0 }
@@ -1550,21 +1537,8 @@ mod tests {
     #[test]
     fn wake_eventfd_notify_coalesces_and_drains() {
         let fd = new_wake_fd().unwrap();
-        let st = AppState {
-            running: AtomicBool::new(false),
-            hold_mode: AtomicBool::new(false),
-            hotkey_held: AtomicBool::new(false),
-            grabbing: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
-            pointer_inside: AtomicBool::new(false),
-            uinput_ok: AtomicBool::new(false),
-            button_code: AtomicU16::new(BTN_LEFT),
-            hotkey_code: AtomicU16::new(0),
-            vals: Default::default(),
-            clicks: AtomicU32::new(0),
-            parker: OnceLock::new(),
-            wake_fd: AtomicI32::new(fd),
-        };
+        let st = AppState::new();
+        st.wake_fd.store(fd, O::SeqCst);
         assert!(!readable(fd));
         for _ in 0..1000 {
             notify(&st); // must never block or fill up
@@ -1572,71 +1546,69 @@ mod tests {
         assert!(readable(fd));
         drain_wake_fd(fd); // one read clears every pending notify
         assert!(!readable(fd));
-        notify(&st);
-        assert!(readable(fd));
         st.wake_fd.store(-1, O::SeqCst);
-        drain_wake_fd(fd);
         notify(&st); // fd disabled no-op, no write to a closed/other fd
         assert!(!readable(fd));
         unsafe { libc::close(fd) };
     }
 
     #[test]
-    fn fill_matches_scalar() {
-        for len in [0usize, 1, 5, 15, 16, 17, 31, 64, 340, 1001] {
-            let mut a = vec![7u32; len];
-            let mut b = vec![7u32; len];
-            simd::fill(&mut a, CYAN);
-            b.fill(CYAN);
-            assert_eq!(a, b, "len {len}");
+    fn key_names() {
+        let mut b = String::new();
+        for (code, name) in [
+            (0, "NONE"),
+            (14, "BACKSPACE"),
+            (30, "A"),
+            (93, "KATAKANAHIRAGANA"),
+            (248, "MICMUTE"),
+            (275, "BTN_SIDE"),
+            (600, "KEY 600"),
+        ] {
+            assert_eq!(write_key_name(code, &mut b), name);
+        }
+    }
+
+    fn typed(s: &str) -> NumField {
+        let mut f = NumField::from_digit(b'0');
+        for ch in s.bytes() {
+            f.push(ch, MAXW[MS_FIELD], true);
+        }
+        f
+    }
+
+    #[test]
+    fn decimal_ms_entry() {
+        assert_eq!(typed(".1").as_str(), "0.1");
+        assert_eq!(typed("0.1").value(true), 1);
+        assert_eq!(typed("0.19").value(true), 1); // one decimal only
+        assert_eq!(typed("1..5").value(true), 15);
+        assert_eq!(typed("123456.7").as_str(), "1234.7");
+        assert!(!NumField::from_digit(b'0').push(b'.', 3, false));
+    }
+
+    #[test]
+    fn interval_floor() {
+        let st = AppState::new();
+        st.vals[1].store(0, O::Relaxed);
+        assert_eq!(st.interval(), Duration::from_millis(1));
+        st.vals[MS_FIELD].store(1, O::Relaxed);
+        assert_eq!(st.interval(), Duration::from_micros(100));
+    }
+
+    #[test]
+    fn every_key_name_has_glyphs() {
+        for ch in KEY_NAMES.bytes().filter(|&c| c != b' ' && c != b'-') {
+            assert!(CHARS.contains(&ch), "{}", ch as char);
         }
     }
 
     #[test]
-    fn glyph_row_matches_scalar_for_all_bytes() {
-        for bits in 0..=255u8 {
-            let mut a0 = [0x1111_1111u32; 16];
-            let mut a1 = [0x2222_2222u32; 16];
-            let (mut b0, mut b1) = (a0, a1);
-            simd::blit_row_k2(&mut a0, &mut a1, bits, YEL);
-            simd::blit_row_k2_scalar(&mut b0, &mut b1, bits, YEL);
-            assert_eq!((a0, a1), (b0, b1), "bits {bits:08b}");
-        }
-    }
-
-    #[test]
-    fn text_fast_path_is_pixel_identical_to_original() {
-        let all: String = (0x20u8..0x60).map(|b| b as char).collect();
-        let (mut fast, mut slow) = canvas_pair();
-
-        let mut cf = Canvas { w: W, h: H, px: &mut fast };
-        let mut cs = Canvas { w: W, h: H, px: &mut slow };
-
-        for (i, chunk) in all.as_bytes().chunks(20).enumerate() {
-            let s = std::str::from_utf8(chunk).unwrap();
-            let y = 10 + i as i32 * 14;
-            cf.text(PAD_X, y, s, WHITE);
-
-            let mut x = PAD_X;
-            for ch in s.bytes() {
-                let g = &GLYPH[(ch - 0x20) as usize];
-                cs.glyph_scalar(x, y, g, WHITE, S);
-                x += 8 * S;
-            }
-        }
-        assert!(fast == slow);
-    }
-
-    #[test]
-    fn edge_clipping_falls_back_correctly() {
-        for (x, y) in [(-5, 3), (W - 7, 3), (3, -4), (3, H - 5), (W - 16, H - 12)] {
-            let (mut fast, mut slow) = canvas_pair();
-            Canvas { w: W, h: H, px: &mut fast }.text(x, y, "AB", MUT);
-            let mut cs = Canvas { w: W, h: H, px: &mut slow };
-            for (i, ch) in "AB".bytes().enumerate() {
-                cs.glyph_scalar(x + i as i32 * 16, y, &GLYPH[(ch - 0x20) as usize], MUT, S);
-            }
-            assert!(fast == slow, "({x},{y})");
+    fn clipping_never_panics() {
+        let mut px = vec![0; FRAME_PX];
+        let mut c = Canvas { w: W, h: H, px: &mut px };
+        for (x, y) in [(-9, -9), (W - 5, H - 5), (-100, 3), (W, H)] {
+            c.text(x, y, "AB", WHITE);
+            c.round_rect(Rect::new(x, y, 40, 24), RADIUS, WHITE);
         }
     }
 }
