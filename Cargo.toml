@@ -1,14 +1,13 @@
 [package]
 name = "Rlicker"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 
 [dependencies]
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
-evdev = "0.13.2"
-libc = "0.2"
+libc = "0.2.192"
 
 [profile.release]
 opt-level = "s"
